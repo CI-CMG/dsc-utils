@@ -12,10 +12,17 @@ import json
 
 """
 update_dsc_portal.py
-Given a raw corals database CSV-format file, produces 3 output files to support the Deep-sea Corals Portal:
+Given a raw corals database CSV-format file and (optionally) files for new and modified records, produces up to seven 
+output files to support the Deep-sea Corals Portal:
   * scientific_names.json: list of unique values in the ScientificName field
-  * DSCRTP_NatDB_FeatureLayer.csv: CSV-format data file to update the hosted feature layer of points
-  * h3_summary.csv: CSV-format data file to update the hosted feature layer of H3 hexbins    
+  * all_features.csv: CSV-format data file to update the hosted feature layer of points
+  * modified_features.csv: CSV-format data file to update attribures of the existing the hosted feature layer
+  * new_features.csv: CSV-format data file to add new features to the hosted feature layer
+  * h3_summary.csv: CSV-format data file to update the hosted feature layer of H3 hexbins
+  * oceans.csv: CSV-format look-up table mapping the original names to integer codes
+  * fish_councils.csv: CSV-format look-up table mapping the original names to integer codes
+All output file names can be overridden with command-line parameters. The all_features.csv file is not generally used
+unless reloading the entire feature layer.
 """
 
 # columns written to the output file. Includes generated columns
@@ -27,8 +34,36 @@ output_columns = [
     'SamplingEquipment', 'Temperature', 'Salinity', 'Oxygen', 'DataProvider', 'h3_2', 'h3_1'
 ]
 
-
+#
+# TODO extract these functions to external module
 # supporting functions
+#
+def get_ocean_lut():
+    return {
+        'Arctic': 0,
+        'Indian': 1,
+        'North Atlantic': 2,
+        'North Pacific': 3,
+        'South Atlantic': 4,
+        'South Pacific': 5,
+        'Southern': 6
+    }
+
+
+def get_fmc_lut():
+    return {
+        'Caribbean': 0,
+        'Gulf (formerly Gulf of Mexico)': 1,
+        'Mid-Atlantic': 2,
+        'New England': 3,
+        'North Pacific': 4,
+        'Pacific': 5,
+        'South Atlantic': 6,
+        'Unknown': 7,
+        'Western Pacific': 8
+    }
+
+
 def calc_h3(row, level=1):
     try:
         return h3.latlng_to_cell(row['Latitude'], row['Longitude'], level)
@@ -42,11 +77,11 @@ def add_h3_index(df, column_name, level=1):
 
 def calc_centroid_lat(row):
     # linter warning is incorrect. The function returns a 2-element tuple
-    return round(h3.cell_to_latlng(row['h3_2'])[0], 5)
+    return round(h3.cell_to_latlng(row['h3_2'])[0], 5) # noqa
 
 
 def calc_centroid_lon(row):
-    return round(h3.cell_to_latlng(row['h3_2'])[1], 5)
+    return round(h3.cell_to_latlng(row['h3_2'])[1], 5) # noqa
 
 
 def add_centroid_lat(df):
@@ -61,6 +96,7 @@ def write_out_scientific_names(data, filepath):
     """given a DataFrame and file path, write all unique values from the ScientificName column"""
     with open(filepath, "w") as outfile:
         outfile.write(json.dumps(sorted(data['ScientificName'].unique())))
+        outfile.write("\n")
 
 
 def write_out_hexbins(data, filepath):
@@ -145,17 +181,27 @@ def get_data_typing_row(df):
             'Temperature': 3.40,
             'Salinity': 34.60,
             'Oxygen': 0.80,
-             'DataProvider': 'NOAA, Alaska Fisheries Science Center',
+            'DataProvider': 'NOAA, Alaska Fisheries Science Center',
             'h3_2': '8428191ffffffff',
             'h3_1': None
         })
 
 
-def write_out_corals(data, corals_file, oceans, councils):
+def check_for_duplicate_catalog_numbers(df):
+    counts = df['CatalogNumber'].value_counts()
+    duplicates = counts[counts > 1]
+    if len(duplicates):
+        logging.warning(f"found {len(duplicates)} records with duplicate catalog numbers")
+        df.drop_duplicates(inplace=True)
+
+
+def write_out_corals(data, corals_file):
     """ prepare data for corals feature layer"""
+    oceans = get_ocean_lut()
+    councils = get_fmc_lut()
+
     # A bit of a hack to accommodate ArcGIS Online import. For fields other than String type, the first few rows must
     # contain a representative value.
-
     # find the first row with values for numeric columns
     data_typing_row = get_data_typing_row(data)
 
@@ -165,14 +211,12 @@ def write_out_corals(data, corals_file, oceans, councils):
         warnings.filterwarnings("ignore", category=FutureWarning)
         data = pd.concat([pd.DataFrame([data_typing_row]), data], ignore_index=True)
 
-    # ArcGIS doesn't allow duplicate CatalogNumber
+    # concatenating row cause duplicate CatalogNumber which the feature layer schema doesn't allow
     data.drop_duplicates(inplace=True)
 
     # replace string columns for Ocean and FishCouncil names with integers
     data['OceanCode'] = data['Ocean'].map(oceans).astype('int8')
-    # data['FishCouncilRegion'].fillna('Unknown', inplace=True)
     data['FishCouncilRegion'] = data['FishCouncilRegion'].fillna('Unknown')  # not all records have FMC values which is a problem
-
     data['FishCouncilRegionCode'] = data['FishCouncilRegion'].map(councils).astype('int8')
 
     # rename to match FeatureLayer. Accommodate reserved word "Order"
@@ -217,26 +261,35 @@ def load_cleaned_file(filepath):
     # programmatically determined charset of 'ascii' fails w/ UnicodeDecodeError but 'cp1252' works
     # charset = get_charset(in_filename)
 
-    # see https://pandas.pydata.org/pandas-docs/dev/reference/api/pandas.read_csv.html
-    df = pd.read_csv(
-        filepath,
-        # encoding must be specified when reading excel output?
-        encoding='cp1252',
-        # na_values supplements built-in list of null value placeholders
-        na_values=['-999.0', ' '],
-        dtype=dscrtp_dtypes,
-        usecols=input_columns,
-        # index_col='CatalogNumber',
-        low_memory=False)
+    if filepath.endswith('.csv'):
+        # see https://pandas.pydata.org/pandas-docs/dev/reference/api/pandas.read_csv.html
+        df = pd.read_csv(
+            filepath,
+            # encoding must be specified when reading excel output?
+            encoding='cp1252',
+            # na_values supplements built-in list of null value placeholders
+            na_values=['-999.0', ' '],
+            dtype=dscrtp_dtypes,
+            usecols=input_columns,
+            # index_col='CatalogNumber',
+            low_memory=False)
+    elif filepath.endswith('.txt'):
+        df = pd.read_table(
+            filepath,
+            # encoding must be specified when reading excel output?
+            encoding='cp1252',
+            # na_values supplements built-in list of null value placeholders
+            na_values=['-999.0', ' '],
+            dtype=dscrtp_dtypes,
+            usecols=input_columns,
+            # index_col='CatalogNumber',
+            low_memory=False)
+    else:
+        raise ValueError('File extension must be .csv or .txt')
 
     logging.info(f'Loaded {len(df)} rows from {filepath}')
     return df
 
-def write_adds_file():
-    pass
-
-def write_updates_file():
-    pass
 
 def load_uncleaned_file(filepath):
     dscrtp_dtypes = defaultdict(lambda: 'string', {
@@ -260,14 +313,32 @@ def load_uncleaned_file(filepath):
         'Longitude', 'DepthInMeters', 'ObservationDate', 'ObservationYear', 'SurveyID', 'Vessel', 'PI', 'EventID',
         'SamplingEquipment', 'Temperature', 'Salinity', 'Oxygen', 'DataProvider']
 
-    df = pd.read_csv(
-        filepath,
-        encoding='cp1252',
-        na_values=['-999.0', ' '],
-        dtype=dscrtp_dtypes,
-        usecols=input_columns,
-        # index_col='CatalogNumber',
-        low_memory=False)
+    if filepath.endswith('.csv'):
+        # see https://pandas.pydata.org/pandas-docs/dev/reference/api/pandas.read_csv.html
+        df = pd.read_csv(
+            filepath,
+            # encoding must be specified when reading excel output?
+            encoding='cp1252',
+            # na_values supplements built-in list of null value placeholders
+            na_values=['-999.0', ' '],
+            dtype=dscrtp_dtypes,
+            usecols=input_columns,
+            # index_col='CatalogNumber',
+            low_memory=False)
+    elif filepath.endswith('.txt'):
+        df = pd.read_table(
+            filepath,
+            # encoding must be specified when reading excel output?
+            encoding='cp1252',
+            # na_values supplements built-in list of null value placeholders
+            na_values=['-999.0', ' '],
+            dtype=dscrtp_dtypes,
+            usecols=input_columns,
+            # index_col='CatalogNumber',
+            low_memory=False)
+    else:
+        raise ValueError('File extension must be .csv or .txt')
+
     raw_linecount = len(df)
     # remove invalid rows
     df.drop(df[df['Flag'] > 0].index, inplace=True)
@@ -276,10 +347,28 @@ def load_uncleaned_file(filepath):
     return df
 
 
-# def main(in_filename, output_dir):
+def write_ocean_values(data, filepath):
+    # retrieve hardcoded lookup table for Ocean values and compare to values in current file
+    ocean_lut = get_ocean_lut()
+    new_ocean_lut = {value: i for i, value in enumerate(np.sort(data['Ocean'].unique()))}
+    if not ocean_lut == new_ocean_lut:
+        logging.warning(f'ocean names do not match expected values')
+    pd.Series(ocean_lut).to_csv(path_or_buf=filepath, index_label='name', header=['value'])
+
+
+def write_fmc_values(data, filepath):
+    # retrieve hardcoded lookup table for Fishery Management Council Regions and compare to values in current file
+    data['FishCouncilRegion'] = data['FishCouncilRegion'].fillna('Unknown')  # not all records have FMC values which is a problem
+    fmc_lut = get_fmc_lut()
+    new_fmc_lut = {value: i for i, value in enumerate(np.sort(data['FishCouncilRegion'].unique()))}
+    if not fmc_lut == new_fmc_lut:
+        logging.warning(f'FisheryManagementCouncil names do not match expected values')
+    pd.Series(fmc_lut).to_csv(path_or_buf=filepath, index_label='name', header=['value'])
+
+
 def main(args):
     input_filename = args.complete_database
-    output_dir=args.output_dir
+    output_dir = args.output_dir
     hexbin_filename = args.hexbin_filename
     scientific_names_filename = args.scientific_names
 
@@ -292,17 +381,11 @@ def main(args):
     # load complete database to generate look up tables and list of unique scientific names
     df = load_cleaned_file(args.complete_database)
 
-    # create and write out lookup table for Ocean values
-    ocean_lut = {value: i for i, value in enumerate(np.sort(df['Ocean'].unique()))}
-    output_filename = str(os.path.join(output_dir, args.oceans_lut))
-    pd.Series(ocean_lut).to_csv(path_or_buf=output_filename, index_label='name', header=['value'])
+    # check ocean values and write out
+    write_ocean_values(data=df, filepath=os.path.join(output_dir, args.oceans_lut))
 
-    # create and write out lookup table for Fishery Management Council Regions
-    # df['FishCouncilRegion'].fillna('Unknown', inplace=True)  # not all records have FMC values which is a problem
-    df['FishCouncilRegion'] = df['FishCouncilRegion'].fillna('Unknown')  # not all records have FMC values which is a problem
-    output_filename = str(os.path.join(output_dir, args.fish_councils_lut))
-    fmc_lut = {value: i for i, value in enumerate(np.sort(df['FishCouncilRegion'].unique()))}
-    pd.Series(fmc_lut).to_csv(output_filename, index_label='name', header=['value'])
+    # check fmc values and write out
+    write_fmc_values(data=df, filepath=os.path.join(output_dir, args.fish_councils_lut))
 
     # to be uploaded to https://www.ncei.noaa.gov/waf/dsc-data/config/DeepSeaCorals/scientific_names.json
     write_out_scientific_names(data=df, filepath=os.path.join(output_dir, scientific_names_filename))
@@ -310,40 +393,22 @@ def main(args):
     # TODO replace with direct update of hosted feature layer
     write_out_hexbins(data=df, filepath=os.path.join(output_dir, hexbin_filename))
 
-    if args.adds and os.path.exists(args.adds):
-        # in future updates, only cleaned files will be provided
-        # adds_df = load_cleaned_file(args.adds)
-        adds_df = load_uncleaned_file(args.adds)
+    # write out complete database in form suitable for updating corals feature layer
+    write_out_corals(data=df, corals_file=os.path.join(output_dir, args.all_output))
 
-        # WARNING: mutates the provided DataFrame
-        write_out_corals(
-            data=adds_df,
-            corals_file=os.path.join(output_dir, args.adds_output),
-            oceans=ocean_lut,
-            councils=fmc_lut
-        )
+    if args.adds and os.path.exists(args.adds):
+        adds_df = load_cleaned_file(args.adds)
+        logging.info(f'preparing {len(adds_df)} new records')
+        write_out_corals( data=adds_df, corals_file=os.path.join(output_dir, args.adds_output))
     else:
-        logging.info(f'new features file not provided or does not exist')
+        logging.warning(f'new features file not provided or does not exist')
 
     if args.updates and os.path.exists(args.updates):
-        # updates_df = load_cleaned_file(args.updates)
-        updates_df = load_uncleaned_file(args.updates)
-
-        # WARNING: mutates the provided DataFrame
-        write_out_corals(
-            data=updates_df,
-            corals_file=os.path.join(output_dir, args.updates_output),
-            oceans=ocean_lut,
-            councils=fmc_lut
-        )
+        updates_df = load_cleaned_file(args.updates)
+        logging.info(f'preparing {len(updates_df)} changed records')
+        write_out_corals(data=updates_df, corals_file=os.path.join(output_dir, args.updates_output))
     else:
-        logging.info(f'new features file not provided or does not exist')
-
-    if args.deletes and os.path.exists(args.deletes):
-        # TODO handles deletes via ArcGIS Python API
-        pass
-    else:
-        logging.info(f'deletes file not provided or does not exist')
+        logging.warning(f'updates features file not provided or does not exist')
 
 
 if __name__ == "__main__":
@@ -361,7 +426,7 @@ if __name__ == "__main__":
     arg_parser.add_argument("--complete_database", required=True, help="path to CSV file of complete database")
     arg_parser.add_argument("--adds", help="path to CSV file of new records")
     arg_parser.add_argument("--updates", help="path to CSV file of modified records")
-    arg_parser.add_argument("--deletes", help="path to CSV file of CatalogNumbers to delete")
+    arg_parser.add_argument("--all_output", default="all_features.csv", help="output file for all features")
     arg_parser.add_argument("--updates_output", default="modified_features.csv", help="output file for modified features")
     arg_parser.add_argument("--adds_output", default="new_features.csv", help="output file new features")
     arg_parser.add_argument("--output_dir", default=".", help="directory to hold output files, default is current directory")
@@ -376,5 +441,4 @@ if __name__ == "__main__":
     logging.basicConfig(level=levels.get(args.loglevel))
     logging.getLogger('chardet').level = logging.ERROR
 
-    # main(in_filename=args.input, output_dir=args.output_dir, overwrite=args.overwrite)
     main(args)
