@@ -99,14 +99,18 @@ def write_out_scientific_names(data, filepath):
         outfile.write("\n")
 
 
-def write_out_hexbins(data, filepath):
+def write_out_hexbins(df, filepath):
     """given a DataFrame and file path, write out a CSV file with one record per unique H3 value"""
+
+    # create a copy to avoid mutating the DataFrame passed in
+    data = df.copy()[['Longitude', 'Latitude', 'DepthInMeters', 'Salinity', 'Temperature', 'Oxygen']]
 
     # add columns for H3 indexes
     add_h3_index(data, 'h3_2', level=4)
 
     # create new DataFrame initialized with counts per hexbin
     h3_df = pd.DataFrame({'counts': data['h3_2'].value_counts().sort_index()})
+
     # convert index values to column
     h3_df.reset_index(inplace=True)
     h3_df.rename(columns={'index': 'h3_2'}, inplace=True)
@@ -124,11 +128,18 @@ def write_out_hexbins(data, filepath):
         min_oxygen=data.groupby(['h3_2'])['Oxygen'].min().values,
         max_oxygen=data.groupby(['h3_2'])['Oxygen'].max().values
     )
+
     # Feature Layer uses centroid points as geometry
     add_centroid_lat(h3_df)
     add_centroid_lon(h3_df)
 
+    # rename to match FeatureLayer
+    h3_df.rename(columns={'h3_2': 'h3'}, inplace=True)
+
+    # export to file
     h3_df.to_csv(filepath, header=True, index=False)
+
+    return h3_df
 
 
 def get_data_typing_row(df):
